@@ -8,7 +8,6 @@ import {
   type BoardCardDto,
   type BoardColumnDto,
   type BoardDto,
-  type BoardParentDto,
 } from "../../services/sprints-api";
 import {
   useAssignSprintItem,
@@ -30,19 +29,53 @@ function errorMessage(error: unknown): string | null {
   return error instanceof ApiError ? error.message : "Operace se nezdařila.";
 }
 
-/** Kanban board of one sprint: columns = project workflow states, cards = tasks / bugs of the sprint. */
+/** A row of the board: one user story (or the cards that belong to no story) with the status derived for this sprint. */
+type StoryRow = { storyId: number | null; title: string; status: WorkflowStateType | null; isGeneric: boolean };
+type FeatureGroup = { key: string; title: string; status: WorkflowStateType | null; rows: StoryRow[] };
+
+function buildGroups(board: BoardDto): FeatureGroup[] {
+  const groups: FeatureGroup[] = board.features.map((feature) => ({
+    key: `f${feature.itemId}`,
+    title: feature.title,
+    status: feature.status,
+    rows: feature.children.map((story) => ({
+      storyId: story.itemId,
+      title: story.title,
+      status: story.status,
+      isGeneric: story.isGeneric,
+    })),
+  }));
+
+  // Defensive: cards without a user story still have to be visible somewhere.
+  const hasOrphans = board.columns.some((c) => c.cards.some((card) => card.userStoryId === null));
+  if (hasOrphans)
+    groups.push({
+      key: "none",
+      title: "Bez featury",
+      status: null,
+      rows: [{ storyId: null, title: "Bez user story", status: null, isGeneric: false }],
+    });
+  return groups;
+}
+
+/**
+ * Kanban board of one sprint as a matrix: rows = user stories (grouped under their feature),
+ * columns = project workflow states, cells = tasks / bugs of that story in that state.
+ */
 export function SprintBoard({ projectId, board }: { projectId: number; board: BoardDto }) {
   const sprintId = board.sprint.id;
   const readOnly = board.sprint.state === SprintState.Completed;
   const move = useUpdateSprintItemState(sprintId);
   const unassign = useUnassignSprintItem(projectId);
-  const [dragOverColumn, setDragOverColumn] = React.useState<number | null>(null);
+  const [dragging, setDragging] = React.useState<BoardCardDto | null>(null);
+  const [dragOverCell, setDragOverCell] = React.useState<string | null>(null);
 
   function moveCard(itemId: number, column: BoardColumnDto) {
     const current = board.columns.find((c) => c.cards.some((card) => card.itemId === itemId));
     if (current && current.id !== column.id) move.mutate({ itemId, workflowStateId: column.id });
   }
 
+  const groups = React.useMemo(() => buildGroups(board), [board]);
   const error = errorMessage(move.error) ?? errorMessage(unassign.error);
 
   return (
@@ -53,50 +86,114 @@ export function SprintBoard({ projectId, board }: { projectId: number; board: Bo
         </p>
       )}
 
-      <div className="flex gap-4 overflow-x-auto pb-2">
-        {board.columns.map((column) => (
-          <section
-            key={column.id}
-            aria-label={column.title}
-            onDragOver={(e) => {
-              if (readOnly) return;
-              e.preventDefault();
-              setDragOverColumn(column.id);
-            }}
-            onDragLeave={() => setDragOverColumn((id) => (id === column.id ? null : id))}
-            onDrop={(e) => {
-              e.preventDefault();
-              setDragOverColumn(null);
-              const itemId = Number(e.dataTransfer.getData("text/plain"));
-              if (!readOnly && Number.isInteger(itemId)) moveCard(itemId, column);
-            }}
-            className={`min-h-48 w-72 shrink-0 rounded-lg border p-3 ${
-              dragOverColumn === column.id ? "border-blue-400 bg-blue-50" : "border-gray-200 bg-gray-50"
-            }`}
-          >
-            <h2 className="mb-3 flex items-center justify-between font-semibold text-gray-800">
-              <span>{column.title}</span>
-              <span className="rounded-full bg-white px-2 text-xs text-gray-500">{column.cards.length}</span>
-            </h2>
-            <ul className="space-y-2">
-              {column.cards.map((card) => (
-                <KanbanCard
-                  key={card.itemId}
-                  projectId={projectId}
-                  card={card}
-                  columns={board.columns}
-                  currentColumnId={column.id}
-                  readOnly={readOnly}
-                  onMove={(target) => moveCard(card.itemId, target)}
-                  onUnassign={() => unassign.mutate({ sprintId, itemId: card.itemId })}
-                />
-              ))}
-            </ul>
-          </section>
-        ))}
-      </div>
-
-      <FeatureOverview features={board.features} />
+      {groups.length === 0 ? (
+        <p className="text-sm text-gray-500">Sprint zatím neobsahuje žádné tasky ani bugy.</p>
+      ) : (
+        <div className="overflow-x-auto pb-2">
+          <table className="w-full border-separate border-spacing-0 text-sm">
+            <thead>
+              <tr>
+                <th
+                  scope="col"
+                  className="sticky left-0 z-10 min-w-48 border-b border-gray-300 bg-white p-2 text-left font-semibold text-gray-800"
+                >
+                  User story
+                </th>
+                {board.columns.map((column) => (
+                  <th
+                    key={column.id}
+                    scope="col"
+                    className="min-w-60 border-b border-l border-gray-300 bg-gray-50 p-2 text-left font-semibold text-gray-800"
+                  >
+                    <span className="flex items-center justify-between">
+                      <span>{column.title}</span>
+                      <span className="rounded-full bg-white px-2 text-xs font-normal text-gray-500">
+                        {column.cards.length}
+                      </span>
+                    </span>
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            {groups.map((group) => (
+              <tbody key={group.key}>
+                <tr>
+                  <th
+                    scope="rowgroup"
+                    colSpan={board.columns.length + 1}
+                    className="border-b border-gray-300 bg-slate-100 p-2 text-left font-semibold text-gray-900"
+                  >
+                    <span className="flex items-center gap-2">
+                      <span>{group.title}</span>
+                      {group.status !== null && <StatusBadge status={group.status} />}
+                    </span>
+                  </th>
+                </tr>
+                {group.rows.map((row) => (
+                  <tr key={row.storyId ?? "none"}>
+                    <th
+                      scope="row"
+                      className="sticky left-0 z-10 border-b border-gray-200 bg-white p-2 pl-5 text-left align-top font-medium text-gray-800"
+                    >
+                      <span className="flex flex-wrap items-center gap-2">
+                        <span className={row.isGeneric ? "italic" : ""}>{row.title}</span>
+                        {row.status !== null && <StatusBadge status={row.status} />}
+                      </span>
+                    </th>
+                    {board.columns.map((column) => {
+                      const cellKey = `${row.storyId ?? "none"}-${column.id}`;
+                      const cards = column.cards.filter((card) => card.userStoryId === row.storyId);
+                      // A card moves between columns only; its story (row) stays the same.
+                      const accepts = !readOnly && dragging !== null && dragging.userStoryId === row.storyId;
+                      return (
+                        <td
+                          key={column.id}
+                          aria-label={`${row.title} – ${column.title}`}
+                          onDragOver={(e) => {
+                            if (!accepts) return;
+                            e.preventDefault();
+                            setDragOverCell(cellKey);
+                          }}
+                          onDragLeave={() => setDragOverCell((key) => (key === cellKey ? null : key))}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            setDragOverCell(null);
+                            const itemId = Number(e.dataTransfer.getData("text/plain"));
+                            if (accepts && Number.isInteger(itemId)) moveCard(itemId, column);
+                          }}
+                          className={`border-b border-l border-gray-200 p-2 align-top ${
+                            dragOverCell === cellKey ? "bg-blue-50" : "bg-gray-50/50"
+                          }`}
+                        >
+                          <ul className="space-y-2">
+                            {cards.map((card) => (
+                              <KanbanCard
+                                key={card.itemId}
+                                projectId={projectId}
+                                card={card}
+                                columns={board.columns}
+                                currentColumnId={column.id}
+                                readOnly={readOnly}
+                                onDragStart={() => setDragging(card)}
+                                onDragEnd={() => {
+                                  setDragging(null);
+                                  setDragOverCell(null);
+                                }}
+                                onMove={(target) => moveCard(card.itemId, target)}
+                                onUnassign={() => unassign.mutate({ sprintId, itemId: card.itemId })}
+                              />
+                            ))}
+                          </ul>
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            ))}
+          </table>
+        </div>
+      )}
 
       {!readOnly && <BacklogPanel projectId={projectId} sprintId={sprintId} />}
     </div>
@@ -109,6 +206,8 @@ function KanbanCard({
   columns,
   currentColumnId,
   readOnly,
+  onDragStart,
+  onDragEnd,
   onMove,
   onUnassign,
 }: {
@@ -117,18 +216,20 @@ function KanbanCard({
   columns: BoardColumnDto[];
   currentColumnId: number;
   readOnly: boolean;
+  onDragStart: () => void;
+  onDragEnd: () => void;
   onMove: (column: BoardColumnDto) => void;
   onUnassign: () => void;
 }) {
-  const context = [card.featureTitle, card.userStoryTitle].filter(Boolean).join(" › ");
-
   return (
     <li
       draggable={!readOnly}
       onDragStart={(e) => {
         e.dataTransfer.setData("text/plain", String(card.itemId));
         e.dataTransfer.effectAllowed = "move";
+        onDragStart();
       }}
+      onDragEnd={onDragEnd}
       className={`rounded border border-gray-200 bg-white p-2 text-sm shadow-sm ${readOnly ? "" : "cursor-grab"}`}
     >
       <div className="flex items-start justify-between gap-2">
@@ -144,7 +245,6 @@ function KanbanCard({
           {ITEM_TYPE_LABELS[card.type] ?? "?"}
         </span>
       </div>
-      {context && <p className="mt-1 text-xs text-gray-500">{context}</p>}
       {card.assigneeName && <p className="mt-1 text-xs text-gray-500">👤 {card.assigneeName}</p>}
 
       {!readOnly && (
@@ -179,34 +279,6 @@ function StatusBadge({ status }: { status: WorkflowStateType }) {
     <span className={`rounded px-1.5 text-xs font-medium ${STATUS_CLASSES[status]}`}>
       {WORKFLOW_STATUS_LABELS[status]}
     </span>
-  );
-}
-
-/** Features / user stories that have at least one task or bug in the sprint, with their derived status. */
-function FeatureOverview({ features }: { features: BoardParentDto[] }) {
-  if (features.length === 0) return null;
-  return (
-    <section aria-label="Přehled featur a user stories ve sprintu">
-      <h2 className="mb-2 font-semibold text-gray-800">Featury a user stories ve sprintu</h2>
-      <ul className="space-y-2">
-        {features.map((feature) => (
-          <li key={feature.itemId} className="rounded border border-gray-200 p-2">
-            <div className="flex items-center gap-2">
-              <span className="font-medium">{feature.title}</span>
-              <StatusBadge status={feature.status} />
-            </div>
-            <ul className="mt-1 ml-4 space-y-1">
-              {feature.children.map((story) => (
-                <li key={story.itemId} className="flex items-center gap-2 text-sm text-gray-700">
-                  <span>{story.title}</span>
-                  <StatusBadge status={story.status} />
-                </li>
-              ))}
-            </ul>
-          </li>
-        ))}
-      </ul>
-    </section>
   );
 }
 
